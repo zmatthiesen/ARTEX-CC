@@ -13,17 +13,20 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/SREsAreHumanToo/ARTEX-CC/api"
+	"github.com/SREsAreHumanToo/ARTEX-CC/audit"
 	"github.com/SREsAreHumanToo/ARTEX-CC/config"
 	"github.com/SREsAreHumanToo/ARTEX-CC/egress"
 	"github.com/SREsAreHumanToo/ARTEX-CC/evidence"
@@ -236,7 +239,7 @@ func webAPIOptions(dataDir string, authFlag bool, listen string, hosts []string,
 	if authReason != "" {
 		slog.Info("web UI password login required", "reason", authReason)
 	}
-	opts := []api.Option{api.WithDataDir(dataDir), api.WithAuthRequired(authReason != ""), api.WithAllowedHosts(hosts), api.WithToolList(toolList)}
+	opts := []api.Option{api.WithDataDir(dataDir), api.WithAuthRequired(authReason != ""), api.WithAllowedHosts(hosts), api.WithToolList(toolList), api.WithGateTools(mcpserver.SessionTools())}
 	if claudeBin != "" {
 		opts = append(opts, api.WithClaudeBin(claudeBin))
 	}
@@ -402,6 +405,7 @@ func cmdServe(args []string) {
 	showVersion := fs.Bool("version", false, "print version and exit")
 	pg := pgDSN(fs)
 	dataDir := fs.String("data", ".", "data directory for traffic, evidence, etc.")
+	auditDir := fs.String("audit-dir", "", "audit log directory (or ARTEX_AUDIT_DIR env, default <data>/audit)")
 	claudeBin := fs.String("claude-bin", "", "path to the claude CLI binary (or ARTEX_CLAUDE_BIN env, default claude)")
 	proxyAddr := fs.String("proxy", "", "start the recording proxy on ADDR (e.g., 127.0.0.1:8788; a bare :port binds loopback; a non-loopback address needs ARTEX_PROXY_AUTH=user:password)")
 	pluginDir := fs.String("plugin-dir", "", "plugin directory (or ARTEX_PLUGIN_DIR env, default ~/.artex/plugins)")
@@ -491,6 +495,12 @@ func cmdServe(args []string) {
 		os.Exit(1)
 	}
 
+	auditLog, err := openAudit(*auditDir, *dataDir, engCfg.TaskID)
+	if err != nil {
+		slog.Error("failed to open audit log", "err", err)
+		os.Exit(1)
+	}
+
 	autoScope, err := agentScopeAutoApprove(engCfg.AgentScopeAutoApprove, os.Getenv("ARTEX_AGENT_SCOPE_AUTO_APPROVE"))
 	if err != nil {
 		slog.Error("invalid agent scope auto-approve setting", "err", err)
@@ -570,7 +580,12 @@ func cmdServe(args []string) {
 	tools.RegisterAll(reg, s, engCfg.TaskID, engCfg.ExplorationID)
 
 	evStore := evidence.NewStore(*dataDir)
-	tools.RegisterEvidenceTools(reg, evStore, s, engCfg.TaskID)
+	execCfg := evidenceExecConfig()
+	execCfg.Gate = api.CaptureGate(execCfg)
+	riskScorer := tools.RiskScorer(func(cmd string) (int, string, []string) {
+		r := api.ShellRisk(cmd)
+		return r.Score, r.Level, r.Reasons
+	})
 
 	// Read ARTEX_NOISE_PROFILE at startup, so an unknown name is reported now
 	// rather than on the first request to a target.
@@ -600,9 +615,21 @@ func cmdServe(args []string) {
 		if proxyAuth {
 			t.SetProxyAuth(proxyUser, proxyPass)
 		}
+		t.SetAudit(auditLog)
+		absData, err := filepath.Abs(*dataDir)
+		if err == nil {
+			execCfg.Env, err = tools.ProxyEnv(absData, t.ProxyAddr(), t.CACertPath())
+		}
+		if err != nil {
+			slog.Error("routing executors through the recording proxy failed", "err", err)
+			os.Exit(1)
+		}
 		go runProxy(t.Start, &proxyFailed, cancel)
-		tools.RegisterTrafficTools(reg, t, s, engCfg.TaskID, engCfg.ExplorationID)
 		slog.Info("recording proxy started", "addr", t.Addr(), "ca_cert", t.CACertPath())
+	}
+	tools.RegisterEvidenceTools(reg, evStore, s, engCfg.TaskID, execCfg, riskScorer)
+	if t != nil {
+		tools.RegisterTrafficTools(reg, t, s, engCfg.TaskID, engCfg.ExplorationID, auditLog)
 	}
 
 	// srv is assigned below; plugin handlers only read it once serving starts.
@@ -639,6 +666,17 @@ func cmdServe(args []string) {
 	var srvOpts []mcpserver.Option
 	srvOpts = append(srvOpts, mcpserver.WithEngagement(s, engCfg.TaskID, engCfg.ExplorationID))
 	srvOpts = append(srvOpts, mcpserver.WithEvidence(evStore))
+	srvOpts = append(srvOpts, mcpserver.WithAudit(auditLog))
+	if key, err := config.AuditKey(*dataDir); err != nil {
+		slog.Warn("audit digests will differ between processes", "err", err)
+	} else {
+		srvOpts = append(srvOpts, mcpserver.WithAuditKey(key))
+	}
+	if *stdio {
+		srvOpts = append(srvOpts, mcpserver.WithClaudeSessionID(os.Getenv("CLAUDE_CODE_SESSION_ID")))
+	}
+	srvOpts = append(srvOpts, mcpserver.WithExecConfig(execCfg))
+	srvOpts = append(srvOpts, mcpserver.WithRiskScorer(riskScorer))
 	if t != nil {
 		srvOpts = append(srvOpts, mcpserver.WithTraffic(t))
 	}
@@ -646,6 +684,7 @@ func cmdServe(args []string) {
 	var runner *api.Runner
 	var mcpToken string
 	var webIdentity *identity.Signer
+	var setupToken string
 	if *webUI {
 		apiOpts := webAPIOptions(*dataDir, *authFlag || envEnabled("ARTEX_AUTH"), *listen, hosts, reg.Tools(), *claudeBin)
 		if secureCookie != nil {
@@ -676,15 +715,28 @@ func cmdServe(args []string) {
 			slog.Error("setting up the chat shell failed", "err", err)
 			os.Exit(1)
 		}
-		if t != nil {
-			if err := runner.SetProxy(t.ProxyAddr(), t.CACertPath()); err != nil {
-				slog.Error("routing the chat shell through the recording proxy failed", "err", err)
-				os.Exit(1)
-			}
+		if err := runner.SetProxy(execCfg.Env); err != nil {
+			slog.Error("routing the chat shell through the recording proxy failed", "err", err)
+			os.Exit(1)
 		}
-		apiOpts = append(apiOpts, api.WithRunner(runner))
+		apiOpts = append(apiOpts, api.WithRunner(runner), api.WithCaptureExec(execCfg))
 		apiOpts = append(apiOpts, api.WithWrapupChanged(func() { srv.InvalidateWrapup() }))
 		restAPI = api.New(s, t, engCfg.TaskID, engCfg.ExplorationID, apiOpts...)
+		if setupToken, err = restAPI.IssueSetupToken(); err != nil {
+			slog.Error("generating setup token failed", "err", err)
+			os.Exit(1)
+		}
+	}
+	proxyListen := ""
+	if t != nil {
+		proxyListen = t.Addr()
+	}
+	removeEgress, err := setupExecEgress(ctx, execCfg, proxyListen, func(ctx context.Context) ([]tools.ScopeRule, error) {
+		return s.ListScopeRules(ctx, engCfg.TaskID)
+	}, auditLog)
+	if err != nil {
+		slog.Error("restricting executors' egress failed; to run them unrestricted, set ARTEX_EXEC_EGRESS=off in the environment (for Docker Compose, in .env next to docker-compose.yml)", "err", err)
+		os.Exit(1)
 	}
 	changeOrigin := store.NewChangeOrigin()
 	srvOpts = append(srvOpts, mcpserver.WithNotifier(func(name string, args json.RawMessage) {
@@ -728,26 +780,28 @@ func cmdServe(args []string) {
 	if watchesUnowned(restAPI, *stdio) {
 		go restAPI.WatchUnownedChanges(ctx)
 	}
+	// Past this point a failure falls through to the shutdown below, so the
+	// executors stop before their egress restriction is lifted.
+	failed := false
 	if *stdio {
 		slog.Info("serving", "transport", "stdio")
 		if err := srv.ServeStdio(ctx); err != nil && ctx.Err() == nil {
 			slog.Error("stdio server failed", "err", err)
-			os.Exit(1)
+			failed = true
 		}
 	} else if *webUI {
 		mcpHandler := webMCPHandler(srv, mcpToken, webIdentity)
 		handler := loopbackHostOnly(hosts)(webHandler(mcpHandler, restAPI.Handler(), restAPI.RunnerHookHandler()))
 		httpServer := &http.Server{Addr: *listen, Handler: handler}
-		setupToken, err := restAPI.IssueSetupToken()
-		if err != nil {
-			slog.Error("generating setup token failed", "err", err)
-			os.Exit(1)
-		}
 		proxyShown := ""
 		if t != nil {
 			proxyShown = publicProxy(t.Addr())
 		}
 		passwordSet, _ := api.LoginState(*dataDir)
+		egress := ""
+		if execCfg.Drop {
+			egress, _ = api.ResolveEgress(os.Getenv)
+		}
 		// Written to stderr directly so the setup token stays out of the /api/logs buffer.
 		printWebInfo(os.Stderr, webInfo{
 			URL:          publicURL(*listen),
@@ -757,6 +811,7 @@ func cmdServe(args []string) {
 			DataDir:      *dataDir,
 			ProxyAddr:    proxyShown,
 			InDocker:     inDocker(),
+			Egress:       egress,
 		})
 		errCh := make(chan error, 1)
 		go func() { errCh <- httpServer.ListenAndServe() }()
@@ -766,27 +821,31 @@ func cmdServe(args []string) {
 		case err := <-errCh:
 			if err != nil && ctx.Err() == nil {
 				slog.Error("http server failed", "err", err)
-				os.Exit(1)
+				failed = true
 			}
 		case <-ctx.Done():
-			sdCtx, sdCancel := context.WithTimeout(context.Background(), time.Duration(*shutdownSecs)*time.Second)
-			defer sdCancel()
-			// Conversations wrap up through /mcp, so stop them before the HTTP server.
-			runner.StopAll(sdCtx)
-			httpServer.Shutdown(sdCtx)
 		}
+		sdCtx, sdCancel := context.WithTimeout(context.Background(), time.Duration(*shutdownSecs)*time.Second)
+		defer sdCancel()
+		// Conversations wrap up through /mcp, so stop them before the HTTP server.
+		runner.StopAll(sdCtx)
+		httpServer.Shutdown(sdCtx)
 	} else {
 		middleware := listenMiddleware(srv, loadIdentitySigner(*dataDir), listenToken)
 		middleware = append(middleware, loopbackHostOnly(hosts), api.SecurityHeaders)
 		slog.Info("serving", "addr", *listen, "mcp_auth", listenToken != "", "allowed_hosts", hosts)
 		if err := srv.ServeHTTP(ctx, *listen, middleware...); err != nil && ctx.Err() == nil {
 			slog.Error("http server failed", "err", err)
-			os.Exit(1)
+			failed = true
 		}
 	}
 
-	shutdown(t, s, time.Duration(*shutdownSecs)*time.Second)
-	if proxyFailed.Load() {
+	tools.StopExecs()
+	shutdown(t, s, auditLog, time.Duration(*shutdownSecs)*time.Second)
+	if removeEgress != nil {
+		removeEgress()
+	}
+	if failed || proxyFailed.Load() {
 		os.Exit(1)
 	}
 }
@@ -814,7 +873,7 @@ func runProxy(start func() error, failed *atomic.Bool, cancel context.CancelFunc
 	}
 }
 
-func shutdown(t *traffic.Traffic, s *store.Store, timeout time.Duration) {
+func shutdown(t *traffic.Traffic, s *store.Store, a *audit.Log, timeout time.Duration) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
@@ -829,6 +888,36 @@ func shutdown(t *traffic.Traffic, s *store.Store, timeout time.Duration) {
 	if err := s.Close(); err != nil {
 		slog.Error("store close failed", "err", err)
 	}
+	if a != nil {
+		if err := a.Close(); err != nil {
+			slog.Error("audit log close failed", "err", err)
+		}
+	}
+}
+
+// openAudit opens the audit streams in dir, else ARTEX_AUDIT_DIR, else
+// <data>/audit. They are always on, since they are the authoritative record.
+func openAudit(dir, dataDir string, engagementID int64) (*audit.Log, error) {
+	if dir == "" {
+		dir = os.Getenv("ARTEX_AUDIT_DIR")
+	}
+	if dir == "" {
+		dir = filepath.Join(dataDir, "audit")
+	}
+	heartbeat, err := durationEnv("ARTEX_AUDIT_HEARTBEAT", audit.DefaultHeartbeat)
+	if err != nil {
+		return nil, err
+	}
+	l, err := audit.Open(audit.Options{
+		Dir:       dir,
+		Heartbeat: heartbeat,
+		Resource:  audit.Resource{ServiceVersion: strings.TrimPrefix(version, "v"), EngagementID: engagementID},
+	})
+	if err != nil {
+		return nil, err
+	}
+	slog.Info("audit log open", "dir", dir, "heartbeat", heartbeat)
+	return l, nil
 }
 
 func cmdInit(args []string) {
@@ -884,6 +973,12 @@ func cmdInit(args []string) {
 	if err != nil {
 		slog.Warn("failed to generate CA certificate", "err", err)
 	}
+	var claudeEnv [][2]string
+	if certPath != "" {
+		if claudeEnv, err = claudeSettingsEnv(*dataDir, "http://127.0.0.1:8788", certPath); err != nil {
+			slog.Warn("failed to write the proxy CA bundle", "err", err)
+		}
+	}
 
 	taskID, explorationID, err := s.CreateEngagement(ctx, *goal, *desc)
 	if err != nil {
@@ -921,6 +1016,13 @@ func cmdInit(args []string) {
 		if certPath != "" {
 			info["ca_cert_path"] = certPath
 		}
+		if claudeEnv != nil {
+			env := map[string]string{}
+			for _, kv := range claudeEnv {
+				env[kv[0]] = kv[1]
+			}
+			info["claude_settings_env"] = env
+		}
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		enc.Encode(info)
@@ -947,6 +1049,10 @@ func cmdInit(args []string) {
 	}
 	printMCPSnippets(os.Stdout, dsn, *dataDir)
 	fmt.Println()
+	if claudeEnv != nil {
+		printClaudeEnv(os.Stdout, claudeEnv)
+		fmt.Println()
+	}
 	fmt.Println("Flags:")
 	fmt.Println("  --pg        PostgreSQL connection string (or set ARTEX_PG)")
 	fmt.Println("  --data      directory for traffic captures, evidence, and config")
@@ -993,6 +1099,65 @@ func printMCPSnippets(w io.Writer, dsn, dataDir string) {
 		fmt.Fprintln(w, "The password in --pg is shown as ***. Replace it with the real one, or drop")
 		fmt.Fprintln(w, `--pg and set it through the server's environment: "env": {"ARTEX_PG": "<dsn>"}.`)
 	}
+}
+
+// claudeNoProxy keeps loopback, where an HTTP MCP server listens, and
+// Claude Code's own Anthropic hosts off the recording proxy, which would
+// otherwise record their requests, credentials included, as target traffic.
+const claudeNoProxy = "localhost,127.0.0.1,::1,api.anthropic.com,mcp-proxy.anthropic.com,claude.ai,platform.claude.com"
+
+// claudeSettingsEnv is the env block that routes a CLI Claude Code session
+// and its tools through the recording proxy at proxyURL. It writes the same
+// CA copy and CA plus system roots bundle that serve --proxy writes.
+func claudeSettingsEnv(dataDir, proxyURL, caCert string) ([][2]string, error) {
+	absData, err := filepath.Abs(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	proxyEnv, err := tools.ProxyEnv(absData, proxyURL, caCert)
+	if err != nil {
+		return nil, err
+	}
+	var ca, bundle string
+	for _, kv := range proxyEnv {
+		name, value, _ := strings.Cut(kv, "=")
+		switch name {
+		case "NODE_EXTRA_CA_CERTS":
+			ca = value
+		case "SSL_CERT_FILE":
+			bundle = value
+		}
+	}
+	return [][2]string{
+		{"HTTPS_PROXY", proxyURL},
+		{"HTTP_PROXY", proxyURL},
+		{"NO_PROXY", claudeNoProxy},
+		{"NODE_EXTRA_CA_CERTS", ca},
+		{"SSL_CERT_FILE", bundle},
+		{"CURL_CA_BUNDLE", bundle},
+		{"REQUESTS_CA_BUNDLE", bundle},
+	}, nil
+}
+
+func printClaudeEnv(w io.Writer, env [][2]string) {
+	fmt.Fprintln(w, "To record a CLI Claude Code session's HTTP tools, add to ~/.claude/settings.json")
+	fmt.Fprintln(w, "(match the port to serve --proxy; for a non-loopback proxy put the ARTEX_PROXY_AUTH")
+	fmt.Fprintln(w, "credentials in both proxy URLs, as http://user:password@host:port):")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, `  {`)
+	fmt.Fprintln(w, `    "env": {`)
+	for i, kv := range env {
+		sep := ","
+		if i == len(env)-1 {
+			sep = ""
+		}
+		fmt.Fprintf(w, "      %q: %q%s\n", kv[0], kv[1], sep)
+	}
+	fmt.Fprintln(w, `    }`)
+	fmt.Fprintln(w, `  }`)
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "NO_PROXY keeps loopback MCP and Claude Code's Anthropic API traffic off the proxy.")
+	fmt.Fprintln(w, "Tools that ignore these variables, non-HTTP traffic and DNS bypass the proxy.")
 }
 
 func cmdInitDryRun(dataDir, dsn, goal, desc, format string) {
@@ -1067,6 +1232,20 @@ func cmdVersion(args []string) {
 	}
 }
 
+// evidenceExecConfig builds the privilege-drop config for
+// capture_command_output from the executor id env vars the chat shell
+// reads. When the server runs as root on Linux, whether or not chat agents
+// have a shell, the command drops to the base executor uid (offset 0, which
+// no conversation ever gets), so it cannot reach the data directory or
+// another conversation's workspace.
+func evidenceExecConfig() tools.ExecConfig {
+	cfg, _, err := api.ResolveShell(os.Getenv, os.Geteuid())
+	if err != nil || runtime.GOOS != "linux" || os.Geteuid() != 0 {
+		return tools.ExecConfig{}
+	}
+	return tools.ExecConfig{Drop: true, UID: cfg.UID, GID: cfg.GID}
+}
+
 // setupRunnerShell gives chat conversations the Bash tool per
 // ARTEX_CHAT_SHELL, behind the scope hook on this server's listener.
 func setupRunnerShell(runner *api.Runner, listen string) error {
@@ -1088,8 +1267,113 @@ func setupRunnerShell(runner *api.Runner, listen string) error {
 		slog.Info("chat agents have no shell (ARTEX_CHAT_SHELL); they use ARTEX tools only")
 		return nil
 	}
-	slog.Info("chat agents have a Bash tool behind the scope gate", "drop", cfg.Drop, "uid", cfg.UID, "gid", cfg.GID)
+	slog.Info("chat agents have a Bash tool behind the scope gate", "drop", cfg.Drop, "uids_from", cfg.UID, "gids_from", cfg.GID)
 	return runner.SetShell(cfg)
+}
+
+// execEgressRefresh is how often scope mode re-reads the scope and
+// re-resolves its domain names.
+const execEgressRefresh = 30 * time.Second
+
+var canLimitExecCaps = tools.CanLimitExecCaps
+
+// setupExecEgress restricts the outbound traffic of the executor uids,
+// chat agents' Bash commands and capture_command_output, per
+// ARTEX_EXEC_EGRESS and returns what lifts the restriction, nil when there
+// is none. proxyListen is where the recording proxy listens, empty when it
+// is off. Where the restriction was asked for but cannot apply, it fails
+// rather than let executors out unrestricted. Without CAP_SETPCAP the
+// executors keep the server's capability bounding set, which would let a
+// setuid or file-capability program hand one of them CAP_NET_ADMIN and
+// undo the restriction, so that fails too; with the mode off it is only
+// warned about, since executors ran with the full bounding set before it
+// was limited.
+func setupExecEgress(ctx context.Context, ec tools.ExecConfig, proxyListen string, scope func(context.Context) ([]tools.ScopeRule, error), auditor tools.AuditEmitter) (func(), error) {
+	mode, err := api.ResolveEgress(os.Getenv)
+	if err != nil {
+		return nil, err
+	}
+	capsLimited := !ec.Drop || canLimitExecCaps()
+	if mode == api.EgressOff {
+		if !capsLimited {
+			slog.Warn("serve lacks CAP_SETPCAP: chat agents' commands and capture_command_output keep the server's full capability bounding set, so a setuid or file-capability program can give them any capability serve holds; grant CAP_SETPCAP to limit it")
+		}
+		return nil, nil
+	}
+	pin, err := api.ResolveEgressPin(os.Getenv)
+	if err != nil {
+		return nil, err
+	}
+	if reason := api.EgressUnavailable(ec.Drop, proxyListen != ""); reason != "" {
+		return nil, fmt.Errorf("ARTEX_EXEC_EGRESS=%s cannot restrict executors: %s; set it to off to run them unrestricted", mode, reason)
+	}
+	if !capsLimited {
+		return nil, fmt.Errorf("ARTEX_EXEC_EGRESS=%s cannot restrict executors: serve lacks CAP_SETPCAP, so it cannot limit their capability bounding set and a setuid or file-capability program could give them CAP_NET_ADMIN; grant CAP_SETPCAP or set ARTEX_EXEC_EGRESS=off", mode)
+	}
+	lookup := func(ctx context.Context, host string) ([]netip.Addr, error) {
+		return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	}
+	proxies, err := api.ProxyEgress(ctx, proxyListen, lookup)
+	if err != nil {
+		return nil, fmt.Errorf("ARTEX_EXEC_EGRESS=%s: %w", mode, err)
+	}
+	resolv, _ := os.ReadFile("/etc/resolv.conf")
+	fw := api.NewExecFirewall(ec.UID, api.Nameservers(resolv), proxies)
+	pins := api.NewScopeEgress(pin, api.EgressMoveAlert(auditor))
+	scopeEgress := func() ([]netip.Prefix, error) {
+		rules, err := scope(ctx)
+		if err != nil {
+			return nil, err
+		}
+		lctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		return pins.Allow(lctx, rules, lookup), nil
+	}
+	var allow []netip.Prefix
+	if mode == api.EgressScope {
+		if allow, err = scopeEgress(); err != nil {
+			slog.Warn("reading the scope for executor egress failed; only the proxy is reachable until the next refresh", "err", err)
+		}
+	}
+	if err := fw.Install(allow); err != nil {
+		return nil, fmt.Errorf("ARTEX_EXEC_EGRESS=%s: installing the firewall failed; it needs iptables and CAP_NET_ADMIN, which docker-compose.yml grants: %w", mode, err)
+	}
+	slog.Info("executors' egress restricted to loopback, where the recording proxy listens, DNS and, in scope mode, in-scope addresses", "mode", mode, "chain", fw.Chain(), "uids", fw.UIDRange(), "ipv4_only", fw.IPv4Only(), "direct_prefixes", len(allow))
+	var mu sync.Mutex
+	removed := false
+	if mode == api.EgressScope {
+		go func() {
+			tick := time.NewTicker(execEgressRefresh)
+			defer tick.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-tick.C:
+				}
+				allow, err := scopeEgress()
+				if err != nil {
+					slog.Warn("reading the scope for executor egress failed; keeping the current rules", "err", err)
+					continue
+				}
+				mu.Lock()
+				if removed {
+					mu.Unlock()
+					return
+				}
+				if err := fw.Update(allow); err != nil {
+					slog.Warn("updating executor egress rules failed; keeping the current rules", "err", err)
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+	return func() {
+		mu.Lock()
+		defer mu.Unlock()
+		removed = true
+		fw.Remove()
+	}, nil
 }
 
 // durationEnv reads a duration such as 5m from name, def when unset.

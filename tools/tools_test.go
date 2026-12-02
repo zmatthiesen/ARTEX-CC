@@ -87,6 +87,10 @@ func (m *mockStore) ListClaims(_ context.Context, _ int64, _ string) ([]HeldClai
 	return nil, nil
 }
 
+func (m *mockStore) IntentLeases(_ context.Context, _ int64, _ []int64, _ string) ([]ClaimLease, error) {
+	return nil, nil
+}
+
 func (m *mockStore) RecordTargetChange(_ context.Context, _ int64, _ TargetChangeInput) (*TargetChangeRecord, error) {
 	return nil, nil
 }
@@ -189,6 +193,13 @@ func (m *mockStore) ListScopeRules(_ context.Context, _ int64) ([]ScopeRule, err
 
 func (m *mockStore) IsInScope(_ context.Context, _ int64, _ string) (bool, string, string, error) {
 	return true, "mock: always in scope", "", nil
+}
+func (m *mockStore) CheckScope(_ context.Context, _ int64, targets []string) ([]ScopeCheck, error) {
+	out := make([]ScopeCheck, len(targets))
+	for i := range out {
+		out[i] = ScopeCheck{InScope: true, Reason: "mock: always in scope"}
+	}
+	return out, nil
 }
 
 func (m *mockStore) UpdateNodeFields(_ context.Context, _ int64, _ string, _ map[string]any) error {
@@ -402,6 +413,9 @@ func TestGraphOverviewToolCallsMock(t *testing.T) {
 	}
 	if !strings.Contains(result.Content, `"findings_total"`) {
 		t.Fatalf("expected content to contain findings_total, got: %s", result.Content)
+	}
+	if !strings.Contains(result.Content, `"data_note":"`+overviewDataNote+`"`) {
+		t.Fatalf("expected content to carry the data note, got: %s", result.Content)
 	}
 }
 

@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/SREsAreHumanToo/ARTEX-CC/egress"
@@ -31,12 +33,48 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 	if f.Request.Method == http.MethodConnect && (f.ConnContext == nil || f.ConnContext.Intercept) {
 		return
 	}
+	if f.Request.Method == http.MethodConnect && s.t != nil {
+		s.t.openTunnel(f)
+	}
+	if otherUpstream(f) {
+		f.UseSeparateClient = true
+	}
 	pace(f)
 }
 
-func (s *sink) ClientDisconnected(_ *mproxy.ClientConn) {
+// otherUpstream reports whether a plain-HTTP request names another host:port
+// than the upstream connection go-mitmproxy keeps for its client connection.
+// go-mitmproxy dials that connection for the first plain-HTTP request's host
+// and sends every later request of the client connection over it, so a
+// keep-alive client sharing one proxy connection across hosts would have host
+// b's request, with its Cookie and Authorization headers, delivered to host a.
+// Requests inside an intercepted TLS tunnel are left alone: the tunnel names
+// its server.
+func otherUpstream(f *mproxy.Flow) bool {
+	cc := f.ConnContext
+	if f.Request.Method == http.MethodConnect || cc == nil || cc.ServerConn == nil || cc.ClientConn == nil || cc.ClientConn.Tls ||
+		!strings.EqualFold(f.Request.URL.Scheme, "http") {
+		return false
+	}
+	port := f.Request.URL.Port()
+	if port == "" {
+		port = "80"
+	}
+	return !strings.EqualFold(net.JoinHostPort(f.Request.URL.Hostname(), port), cc.ServerConn.Address)
+}
+
+func (s *sink) ClientDisconnected(cc *mproxy.ClientConn) {
 	if s.t != nil {
 		s.t.snaps.requestSweep()
+		s.t.closeTunnel(cc, nil)
+	}
+}
+
+// HTTPConnectError fires when a CONNECT cannot be set up, which for a
+// passthrough tunnel means it never carried anything.
+func (s *sink) HTTPConnectError(f *mproxy.Flow, err error) {
+	if s.t != nil && f.ConnContext != nil && !f.ConnContext.Intercept {
+		s.t.closeTunnel(f.ConnContext.ClientConn, err)
 	}
 }
 

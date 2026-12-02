@@ -45,6 +45,7 @@ artex-cc init --pg "postgres://localhost/ccartex" --goal "Bug bounty: corp.examp
 | `--allowed-host HOST` | Accept `HOST` from a same-host reverse proxy, in the `Host` header and in the `Origin` of web UI writes (or `ARTEX_ALLOWED_HOSTS`). Repeat the flag or separate hosts with commas. Forces `--auth` with `--web`, requires `ARTEX_MCP_TOKEN` without it, and `serve --stdio` refuses to start with it. See [Behind a reverse proxy](/docs/web-ui/#behind-a-reverse-proxy) | none |
 | `--proxy ADDR` | Start the recording MITM proxy on `ADDR`, such as `127.0.0.1:8788`. A bare `:8788` binds loopback only. A non-loopback address such as `0.0.0.0:8788` requires `ARTEX_PROXY_AUTH`, logs a warning, and answers clients other than loopback with 407 unless they send those credentials. See [Recording proxy](#recording-proxy) | off |
 | `--data DIR` | Directory for traffic, evidence and the engagement config | `.` |
+| `--audit-dir DIR` | Directory for the [audit log](#audit-log) (or `ARTEX_AUDIT_DIR`). The audit log is always on | `<data>/audit` |
 | `--claude-bin PATH` | `claude` CLI used by the web UI chat (or `ARTEX_CLAUDE_BIN`) | `claude` |
 | `--plugin-dir DIR` | Plugin directory (or `ARTEX_PLUGIN_DIR`) | `~/.artex/plugins` |
 | `--no-plugins` | Disable plugin loading | off |
@@ -122,17 +123,22 @@ Each variable is a fallback for the matching flag; a flag on the command line wi
 | `ARTEX_APPROVAL_TIMEOUT` | | How long a chat tool call an intercept `ask` rule matches waits for the operator before it is denied (at least `1s`). See [Intercept rules](/docs/web-ui/#intercept-rules) | `5m` |
 | `ARTEX_CHAT_USER_CONFIG` | | Load the server user's own Claude Code settings, plugins, skills and `CLAUDE.md` in web UI chat conversations; off, they load only the runner's settings. Project and local settings never load. See [Chat isolation](/docs/web-ui/#chat-isolation) | off |
 | `ARTEX_NOISE_PROFILE` | | Pace traffic to targets: `off`, `quiet` (2 requests/s per host, burst 4), `balanced` (5/s, burst 10) or `aggressive` (20/s, burst 40). Applies to everything through the recording proxy and to the `enrich_*` HTTP probe. An unknown name is logged at startup and treated as `off`. See [Pacing](#pacing) | `off` |
-| `ARTEX_EXEC_UID`, `ARTEX_EXEC_GID` | | The unprivileged uid and gid chat agents' `Bash` commands run as | `10001` |
+| `ARTEX_EXEC_UID`, `ARTEX_EXEC_GID` | | Where the range of unprivileged uids and gids chat agents' `Bash` commands run as starts. Each conversation gets its own pair from the next 49999 ids; the base id itself is never given out. See [Chat shell](/docs/web-ui/#chat-shell) | `10001` |
+| `ARTEX_EXEC_ACCOUNTS` | | Add an `/etc/passwd` and `/etc/group` entry for each conversation's executor id, so tools that look up the current user, such as `ssh`, work. The Docker image sets it; elsewhere it writes to the host's account files | off (`1` in the Docker image) |
+| `ARTEX_EXEC_EGRESS` | | Restrict what chat agents' `Bash` commands, and `capture_command_output`, can connect to, with an iptables chain on the executor uids: `proxy` allows only loopback (the recording proxy and the scope hook) and DNS to the system's resolvers, `scope` also allows the in-scope IPs and CIDRs and the addresses in-scope domain names resolve to (refreshed every 30 seconds), `off` restricts nothing. Needs the privilege drop, `--proxy`, `iptables`, `CAP_NET_ADMIN` and `CAP_SETPCAP`; when any of them is missing, `serve` refuses to start, with or without `--web`. Where `ip6tables` fails and there is no IPv6 beyond loopback, only IPv4 is restricted, with a warning. `docker-compose.yml` grants the capability and sets `scope`; set `off` in `.env` to opt out. Linux only. See [Executor egress](/docs/web-ui/#executor-egress) | `off` (`scope` in Docker) |
+| `ARTEX_EXEC_EGRESS_PIN` | | In `scope` mode, hold each in-scope domain name to the addresses its first resolution returned. A later address outside them and the in-scope IPs and CIDRs is not allowed directly, stays reachable through the recording proxy, and raises an `egress.scope_dns_moved` [audit alert](#audit-log). `off` allows such addresses directly and still alerts, for targets behind CDNs whose addresses churn. Pins are kept in memory, so editing a rule or restarting `serve` pins afresh. See [Executor egress](/docs/web-ui/#executor-egress) | `on` |
 | `ARTEX_UNOWNED_CHANGE_THRESHOLD` | | How long an unrestored target change may go with no live claim on its restoration before `graph_overview`, `list_changes`, the report and the eval scorecard flag it, in whole minutes. Set it to about two `/loop` intervals if you loop slower than every 5 minutes | `10m` |
 | `ARTEX_WRAPUP` | | `off` (or a false boolean) ignores automatic [wrap-up](/docs/hands-free/#wrap-up) signals and reads any automatic wrap-up already stored as none; `request_wrapup`, `clear_wrapup` and the web UI's **Wrap up now** still work. Read per process, so set it on every `serve` sharing the database. Any other value that is not `on` or a boolean is a startup error | `on` |
 | `ARTEX_WRAPUP_SOFT` | | Utilization fraction at which an automatic window reaches `soft` wrap-up, for every window but `seven_day`. Read by whatever runs [`wrapup signal`](#wrapup-signal-flags) (Claude Code's environment, for the statusline bridge), and by `serve --web` for the [web UI runner](/docs/hands-free/#web-ui-runner), whose spend budget also turns `soft` at this share | `0.85`, or `ARTEX_WRAPUP_HARD` when that is lower |
 | `ARTEX_WRAPUP_WEEKLY_SOFT` | | The same for the `seven_day` window | `0.95`, or `ARTEX_WRAPUP_HARD` when that is lower |
 | `ARTEX_WRAPUP_HARD` | | Utilization fraction at which `five_hour` and `seven_day` reach `hard`; `spend` and `budget` reach it only at 1. Each threshold is above 0 and at most 1, and a soft threshold set above it is an error | `0.95` |
-| `ARTEX_WRAPUP_GRACE` | | At `hard`, how long a web UI conversation in a turn may go without activity (output or an ARTEX call) before the runner stops it, in whole seconds from `1s` to `1h` (Go duration such as `90s`). Also the longest `serve --web` waits at shutdown, one wait shared by all conversations, within `--timeout` less 13 seconds | `3m` |
+| `ARTEX_WRAPUP_GRACE` | | At `hard`, how long a web UI conversation in a turn may go without activity (output, an ARTEX call, or a tool call waiting for an Intercept approval) before the runner stops it, in whole seconds from `1s` to `1h` (Go duration such as `90s`). Also the longest `serve --web` waits at shutdown, one wait shared by all conversations, within `--timeout` less 13 seconds | `3m` |
 | `ARTEX_WRAPUP_RESUME` | | Resume `limited` web UI conversations a minute after their usage window resets (`1`/`true`) | off |
 | `ARTEX_WRAPUP_BUDGET_USD` | | Spend budget for the web UI runner over the whole engagement, on wrap-up window `budget`: `soft` at the `ARTEX_WRAPUP_SOFT` share, `hard` at 100%. `0` turns it off | `0` |
 | `ARTEX_AGENT_SCOPE_AUTO_APPROVE` | | Enforce agents' scope widening at once instead of holding it pending (`1`/`true`), or force it off (`0`/`false`). Overrides the engagement's `agent_scope_auto_approve` either way; any value that is not a boolean is a startup error. Reopens the scope-widening risk on purpose; see [Agent scope auto-approve](/docs/web-ui/#agent-scope-auto-approve) | the engagement's setting, else off |
 | `ARTEX_REQUIRE_IDENTITY` | `--require-identity` | Refuse intent claims from callers without a verified identity (`1`/`true`). Any value that is not a boolean is a startup error. HTTP only | off |
+| `ARTEX_AUDIT_DIR` | `--audit-dir` | Directory for the [audit log](#audit-log) | `<data>/audit` |
+| `ARTEX_AUDIT_HEARTBEAT` | | How often each audit stream gets an `artex.heartbeat` record (Go duration of at least `1s`, such as `30s`) | `60s` |
 | `ARTEX_CLAUDE_BIN` | `--claude-bin` | Path to the `claude` CLI used by the web UI chat | `claude` |
 | `ARTEX_PLUGIN_DIR` | `--plugin-dir` | Plugin directory | `~/.artex/plugins` |
 
@@ -152,7 +158,7 @@ The Docker image also reads these on startup:
 
 ### Docker overrides
 
-`docker-compose.yml` passes these variables from your shell into the `artex` container, so `VAR=... docker compose up` works for them: `ARTEX_PG`, `ARTEX_GOAL`, `ARTEX_MCP_TOKEN`, `ARTEX_PROXY_AUTH`, `ARTEX_PROXY`, `ARTEX_CREDENTIAL_KEY`, `ARTEX_AGENT_SCOPE_AUTO_APPROVE`, `ARTEX_CHAT_SHELL`, `ARTEX_APPROVAL_TIMEOUT`, `ARTEX_CHAT_USER_CONFIG` and `ARTEX_NOISE_PROFILE`, plus `ARTEX_WEB_PORT` and `ARTEX_PROXY_PORT` for the published ports. Left unset or empty, each keeps its default. For example:
+`docker-compose.yml` passes these variables from your shell into the `artex` container, so `VAR=... docker compose up` works for them: `ARTEX_PG`, `ARTEX_GOAL`, `ARTEX_MCP_TOKEN`, `ARTEX_PROXY_AUTH`, `ARTEX_PROXY`, `ARTEX_CREDENTIAL_KEY`, `ARTEX_AGENT_SCOPE_AUTO_APPROVE`, `ARTEX_CHAT_SHELL`, `ARTEX_APPROVAL_TIMEOUT`, `ARTEX_CHAT_USER_CONFIG`, `ARTEX_NOISE_PROFILE`, `ARTEX_EXEC_EGRESS` and `ARTEX_EXEC_EGRESS_PIN`, plus `ARTEX_WEB_PORT` and `ARTEX_PROXY_PORT` for the published ports. Left unset or empty, each keeps its default, which for `ARTEX_EXEC_EGRESS` is `scope` in Docker. For example:
 
 ```sh
 ARTEX_PROXY_AUTH=user:password ARTEX_CREDENTIAL_KEY=$(openssl rand -hex 32) docker compose up -d
@@ -174,11 +180,41 @@ The same file can change the PostgreSQL service, for example `command: ["postgre
 
 ## Data directory
 
-The data directory holds `.artex.json`, the identity and claim label keys (`identity.key`, `owner-label.key`), captured traffic and the proxy CA under `traffic/`, saved evidence under `evidence/`, and with `--web` the web UI's state (`auth.json`, `setup-token.json` until a password is set, `mcp-token`, `mcp-config.json`, conversations, settings, and the [workspace](/docs/web-ui/) under `workspace/`).
+The data directory holds `.artex.json`, the identity, claim label and audit digest keys (`identity.key`, `owner-label.key`, `audit-hmac.key`), captured traffic and the proxy CA under `traffic/`, saved evidence under `evidence/`, the [audit log](#audit-log) under `audit/` (unless `--audit-dir` moves it), and with `--web` the web UI's state (`auth.json`, `setup-token.json` until a password is set, `mcp-token`, `mcp-config.json`, conversations, settings, and the [workspace](/docs/web-ui/) under `workspace/`).
 
 ARTEX writes these owner-only: files 0600, directories 0700. When `init` or `serve` has to create the data directory it creates it 0711, so other users can reach the public CA certificate in `traffic/_ca` without listing anything else; an existing directory keeps its mode. On the first start after upgrading from a version that wrote them world-readable, and only in a directory that already holds a file only ARTEX writes (such as `.artex.json` or `owner-label.key`), ARTEX removes group and other access from the files and directories it owns there and leaves everything else alone. In a fresh or unrelated directory, such as a project folder with its own `workspace/`, it changes nothing.
 
 Because the files are owner-only, run `init` and `serve` as the same user. A `serve` running as another user cannot read `.artex.json` and exits with `failed to load engagement config`.
+
+## Audit log
+
+`serve` writes an append-only audit log as JSON lines, one file per stream, in `<data>/audit/` or the directory `--audit-dir` (or `ARTEX_AUDIT_DIR`) names. The files are the authoritative record; any other export is a copy. Point a log shipper such as Filebeat, Grafana Alloy, Vector, Fluent Bit or the Datadog Agent at `*.jsonl` in that directory.
+
+| File | Stream |
+|------|--------|
+| `target.jsonl` | Traffic to targets |
+| `agent.jsonl` | MCP tool calls and Claude Code hook events |
+| `anthropic.jsonl` | Anthropic API requests |
+
+`serve` creates all three at startup, even when empty, so a shipper can attach before the first event.
+
+**Lines.** Each line is one complete UTF-8 JSON object ending in a newline, written in a single `write`, so concurrent events never interleave. The first key is `time`, the event time in RFC 3339 UTC with nanoseconds, for shippers that read the leading timestamp. Keys are flat and dotted, following OpenTelemetry semantic conventions, with ARTEX-only fields under `artex.*`. Every line carries `log.record.uid` (a ULID, for deduplication, since shippers deliver at least once), `artex.seq` (a sequence number per stream that rises by one per record within one `serve` process, identified by `service.instance.id`, so a gap means a lost record), `artex.schema_version` and `artex.stream`. A line is at most 16 KiB: a longer event has its body and string fields cut and carries `artex.truncated: true`. The [audit schema](/docs/audit-schema/) page lists every field by event, links the JSON Schema and fixtures, and sets out what counts as a breaking change.
+
+**Heartbeat.** Every 60 seconds (`ARTEX_AUDIT_HEARTBEAT`) each stream gets an `artex.heartbeat` record with counters since startup: `artex.heartbeat.events_total`, `artex.heartbeat.dropped_total` and `artex.heartbeat.write_errors_total`, plus `artex.heartbeat.uptime_s` and `artex.heartbeat.interval_s`. A stream with no heartbeat for a few intervals means the writer or the shipper is down, not that agents are idle.
+
+**Tool calls.** Every MCP tool call, failed ones included, writes one `artex.tool_call` record to `agent.jsonl` with `gen_ai.operation.name` `execute_tool`, the tool in `gen_ai.tool.name`, Claude Code's tool use id in `gen_ai.tool.call.id` when the client sends one, `artex.tool.mutating` (false for read-only tools), `artex.duration_ns`, `artex.task_id`, `artex.exploration_id`, and `artex.intent_id` when the arguments name one. Arguments are never written in clear: `artex.tool.args_hmac` is a keyed HMAC-SHA256 digest (128 bits, hex) under `audit-hmac.key` in the data directory, so equal arguments correlate within one install and cannot be guessed offline without the key. The MCP session id is hashed the same way into `mcp.session.id`. A caller with a verified `X-Artex-Identity` gets `artex.identity` and `artex.attribution.identity_trust` `verified`; without one the trust is `none`. A failed call is `WARN` with `error.type` `tool_error` (the tool reported an error), `invalid_arguments`, or `_OTHER` (an internal error); the error text is not recorded, since it can echo arguments.
+
+**Stdio session id.** `serve --stdio` reads `CLAUDE_CODE_SESSION_ID`, which Claude Code sets when it spawns the server, and stamps every `artex.tool_call` record with it as `session.id`, with `artex.attribution.session_id_source` `env.CLAUDE_CODE_SESSION_ID` and `artex.attribution.session_id_trust` `reported`. The value is the one the server was spawned with and is never updated: after `/clear` the conversation has a new session id while the records keep the old one, and after `--continue` the records may carry the original session's id. Treat it as the id of the Claude Code process that started the server, not of the current conversation. HTTP transports do not set `session.id` from the environment.
+
+**Target traffic.** With `--proxy`, every exchange the recording proxy records writes an `artex.http` record to `target.jsonl`: `http.request.method`, `url.full`, `url.scheme`, `url.template`, `server.address`, `server.port`, `http.response.status_code`, `http.request.body.size`, `http.response.body.size`, `user_agent.original` when sent, `error.type` (the status code) for a 4xx or 5xx, `artex.registered_domain` for a host name, `artex.duration_ns` and `artex.exchange_id`, which `traffic_get` resolves. `url.full` is the form ARTEX logs URLs in: path segments that look like ids or tokens are templated and query values read `REDACTED`, so the record carries no secret from the URL. WebSocket and SSE exchanges write theirs when the stream starts, without a response size. A host the proxy passes through unrecorded after interception of it failed writes an `artex.tunnel` record per CONNECT when the connection closes, with `server.address`, `server.port`, `artex.registered_domain`, `artex.duration_ns` and `artex.tunnel.reason` `mitm_failed`, or at once with `error.type` and severity `WARN` when the target cannot be reached. Tunnel byte counts are not recorded yet.
+
+**Alerts.** An alert is an `artex.alert` record in the stream of the event that raised it, with the detector in `security_rule.name` and its severity in `artex.alert.severity`. Every `traffic_clear` call writes an `audit.tamper` alert (severity `high`) to `agent.jsonl`, with the host pattern in `artex.traffic.host`, the counts in `artex.traffic.deleted` and `artex.traffic.kept`, and the caller's verified `artex.identity` when it has one; a failed call carries `error.message`. In `ARTEX_EXEC_EGRESS=scope` mode, an in-scope domain name that resolves to an address outside the addresses it was pinned to and outside the in-scope IPs and CIDRs writes one `egress.scope_dns_moved` alert (severity `warning`) per new address, up to 32 per name, to `agent.jsonl`, with the rule in `artex.scope_rule` and `artex.scope_rule_kind`, the name in `server.address`, the new address in `artex.egress.address`, the pinned ones in `artex.egress.pinned_addresses`, and `artex.egress.action` `proxy_only`, or `allowed` with `ARTEX_EXEC_EGRESS_PIN=off`.
+
+**Rotation.** A file rotates before a write would take it past 100 MiB, and on the first write of a new UTC day. Rotation renames the file, for example `target.jsonl` to `target.jsonl.20261128T100000Z`, and opens a new `target.jsonl`; files are never truncated or copied. Rotated names do not match `*.jsonl`, so a shipper watching that glob does not read a generation twice. The generation just rotated stays uncompressed so a shipper can finish reading it; older generations are gzipped (`target.jsonl.20261128T100000Z.gz`). Rotated files are kept; nothing prunes them yet.
+
+**Permissions.** The directory is created `0750` and the files `0640`, owned by the user `serve` runs as and that user's primary group (`root` in the Docker image). A sidecar shipper reads them as the same user or as a member of that group. A data directory ARTEX created is `0711`, so a group member can reach `<data>/audit` by its path; under a data directory that is `0700`, set `--audit-dir` outside it.
+
+**Backfill.** Several backends reject events older than a limit, for example about 18 hours for Datadog, about 72 hours for Dynatrace and about 14 days for CloudWatch Logs. After a long shipper outage, lines older than that stay only in the files.
 
 ## Credential encryption
 
@@ -221,6 +257,45 @@ For a single tool, passing the CA explicitly is often simpler than trusting it s
 ```sh
 curl --proxy http://localhost:8788 --cacert traffic/_ca/mitmproxy-ca-cert.pem https://app.example.com/
 ```
+
+## Claude Code CLI through the proxy
+
+A CLI Claude Code session only sends its tools' traffic through the recording proxy if the proxy variables are set. Setting them in the `env` block of `~/.claude/settings.json` covers every session, however `claude` was launched, and background agents too: Claude Code [reads that block itself](https://code.claude.com/docs/en/env-vars) and writes it into its own environment, which its tool commands inherit. `artex-cc init` prints the block with your data directory's paths filled in:
+
+```json
+{
+  "env": {
+    "HTTPS_PROXY": "http://127.0.0.1:8788",
+    "HTTP_PROXY": "http://127.0.0.1:8788",
+    "NO_PROXY": "localhost,127.0.0.1,::1,api.anthropic.com,mcp-proxy.anthropic.com,claude.ai,platform.claude.com",
+    "NODE_EXTRA_CA_CERTS": "/path/to/data/runner-proxy-ca.pem",
+    "SSL_CERT_FILE": "/path/to/data/runner-proxy-ca-bundle.pem",
+    "CURL_CA_BUNDLE": "/path/to/data/runner-proxy-ca-bundle.pem",
+    "REQUESTS_CA_BUNDLE": "/path/to/data/runner-proxy-ca-bundle.pem"
+  }
+}
+```
+
+- `HTTPS_PROXY` and `HTTP_PROXY` point at the `--proxy` address of `serve`. Change the port if yours differs. For a proxy beyond loopback, put the `ARTEX_PROXY_AUTH` credentials in both URLs, as `http://user:password@proxy-host:8788`; the settings file then holds that password in plaintext.
+- `NO_PROXY` exempts loopback, so an HTTP MCP connection to `serve` (`http://localhost:9400/mcp`) is not sent through the proxy, and Claude Code's own Anthropic hosts (see below).
+- `NODE_EXTRA_CA_CERTS` names a copy of the proxy CA, for Claude Code and Node tools. `SSL_CERT_FILE`, `CURL_CA_BUNDLE` and `REQUESTS_CA_BUNDLE` name a bundle of the proxy CA and the system's CAs, for OpenSSL-based tools, `curl` and Python `requests`. A bundle rather than the CA alone keeps HTTPS working to hosts the proxy does not intercept. `init` writes both files to the data directory, and `serve --proxy` rewrites them on every start. `artex-cc init --format json` returns the same block as `claude_settings_env`.
+
+Restart Claude Code after editing the file. To record traffic only for a pentest, put the block in that project's `.claude/settings.json` instead.
+
+### What bypasses the proxy
+
+The variables only ask a tool to use the proxy. These connect directly and are not recorded:
+
+- Non-HTTP tools and protocols: `nmap`, `ssh`, raw sockets, database clients, SMB and the like.
+- Tools that ignore the proxy variables, and commands that clear them.
+- DNS: names are resolved by the tool or the system resolver, not through the proxy.
+- Hosts in `NO_PROXY`.
+
+Claude Code itself does not support SOCKS proxies. Confining chat agents' commands so they cannot go around the proxy is what [executor egress](/docs/web-ui/#executor-egress) does for the web UI; a CLI session has no equivalent.
+
+### Claude Code's own API traffic
+
+Claude Code honors the same proxy variables for its own requests. Without the Anthropic hosts in `NO_PROXY`, the proxy intercepts the session's API calls and records them like any target exchange: prompts, completions and the API key or OAuth token in the request headers, stored in plaintext in the traffic index, where agents can read them with the `traffic_*` tools and `traffic_clear` can delete them. The proxy has no special handling for these hosts today. A separate Anthropic stream that keeps this traffic out of the target index and masks the credential is planned ([#365](https://github.com/SREsAreHumanToo/ARTEX-CC/issues/365)). Until it lands, keep `api.anthropic.com`, `mcp-proxy.anthropic.com`, `claude.ai` and `platform.claude.com` in `NO_PROXY`. If you use a gateway or `ANTHROPIC_BASE_URL`, add its host as well. The web UI runner already keeps `claude` off the proxy and gives the variables only to its shell commands.
 
 ## Shell completion
 

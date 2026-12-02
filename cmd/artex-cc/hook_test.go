@@ -42,6 +42,9 @@ func TestPreToolUseHook(t *testing.T) {
 		return string(b)
 	}
 
+	if code, msg := run(`{"tool_name":"Bash","tool_input":{"command":"id"},"cwd":"/work/sub"}`, srv.URL); code != 0 || sent["cwd"] != "/work/sub" {
+		t.Errorf("cwd = %d %q, sent %v", code, msg, sent)
+	}
 	if code, msg := run(bash("nmap -sn 10.0.20.0/24"), srv.URL); code != 0 || sent["conversation"] != "conv-1" || sent["tool_name"] != "Bash" {
 		t.Errorf("allowed = %d %q, sent %v", code, msg, sent)
 	}
@@ -59,11 +62,7 @@ func TestPreToolUseHook(t *testing.T) {
 	}
 }
 
-func TestShellEnv(t *testing.T) {
-	in := []string{"PATH=/usr/bin", "ARTEX_PG=postgres://u:p@db/x", "ANTHROPIC_API_KEY=s", "CLAUDE_CODE_OAUTH_TOKEN=o", "MY_SECRET=x", "HOME=/root", "LANG=C", "NMAP_PRIVILEGED=1", "LC_FOO=x"}
-	if got := shellEnv(in); !slices.Equal(got, []string{"PATH=/usr/bin", "LANG=C", "NMAP_PRIVILEGED=1"}) {
-		t.Errorf("shellEnv = %v", got)
-	}
+func TestReadEnvFile(t *testing.T) {
 	f := filepath.Join(t.TempDir(), "env")
 	if err := os.WriteFile(f, []byte("HTTP_PROXY=http://127.0.0.1:8788\n\nNO_PROXY=localhost\n"), 0o600); err != nil {
 		t.Fatal(err)

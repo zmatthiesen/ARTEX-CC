@@ -52,6 +52,8 @@ type mockStore struct {
 	wrapupErr         error
 	signals           []tools.WrapupSignal
 	wrapupMu          sync.Mutex
+	scopeChecks       [][]string
+	inScope           []string
 }
 
 func (m *mockStore) InsertAsset(context.Context, int64, tools.AssetInput) (int64, error) {
@@ -106,6 +108,9 @@ func (m *mockStore) ListChanges(context.Context, int64, int64, tools.ChangeCurso
 	return nil, nil
 }
 func (m *mockStore) ListClaims(context.Context, int64, string) ([]tools.HeldClaim, error) {
+	return nil, nil
+}
+func (m *mockStore) IntentLeases(context.Context, int64, []int64, string) ([]tools.ClaimLease, error) {
 	return nil, nil
 }
 func (m *mockStore) RecordTargetChange(context.Context, int64, tools.TargetChangeInput) (*tools.TargetChangeRecord, error) {
@@ -164,6 +169,14 @@ func (m *mockStore) ListScopeRules(context.Context, int64) ([]tools.ScopeRule, e
 }
 func (m *mockStore) IsInScope(context.Context, int64, string) (bool, string, string, error) {
 	return false, "", "", nil
+}
+func (m *mockStore) CheckScope(_ context.Context, _ int64, targets []string) ([]tools.ScopeCheck, error) {
+	m.scopeChecks = append(m.scopeChecks, targets)
+	out := make([]tools.ScopeCheck, len(targets))
+	for i, t := range targets {
+		out[i].InScope = slices.Contains(m.inScope, t)
+	}
+	return out, nil
 }
 func (m *mockStore) SaveCredential(context.Context, int64, tools.CredentialInput) (int64, error) {
 	return 0, nil

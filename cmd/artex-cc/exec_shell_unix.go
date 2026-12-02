@@ -6,15 +6,18 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"syscall"
+
+	"github.com/SREsAreHumanToo/ARTEX-CC/tools"
 )
 
 // cmdExecShell is Claude Code's shell prefix for chat agents:
 // exec-shell [--drop UID GID] [--env FILE] COMMAND runs COMMAND with bash,
 // keeping only the allowlisted environment plus FILE's variables, with HOME
 // set to the working directory, and with --drop as UID and GID without
-// supplementary groups.
+// supplementary groups and with only CAP_NET_RAW left in the bounding set.
 func cmdExecShell(args []string) {
 	uid, gid, drop, envFile := 0, 0, false, ""
 	for len(args) > 1 {
@@ -44,11 +47,15 @@ func cmdExecShell(args []string) {
 	if err != nil {
 		execShellFail(126, err)
 	}
-	env := append(shellEnv(os.Environ()), extra...)
+	env := tools.ExecEnv(os.Environ(), extra)
 	if wd, err := os.Getwd(); err == nil {
 		env = append(env, "HOME="+wd)
 	}
 	if drop {
+		runtime.LockOSThread()
+		if err := tools.LimitExecCaps(); err != nil {
+			execShellFail(126, err)
+		}
 		if err := syscall.Setgroups(nil); err != nil {
 			execShellFail(126, err)
 		}
@@ -61,6 +68,9 @@ func cmdExecShell(args []string) {
 		if os.Getuid() != uid || os.Geteuid() != uid {
 			execShellFail(126, fmt.Errorf("still uid %d", os.Geteuid()))
 		}
+		// Each conversation has its own uid, so what one writes to a shared
+		// place such as /tmp stays out of the others' reach.
+		syscall.Umask(0o077)
 	}
 	execShellFail(126, syscall.Exec(shell, []string{"bash", "-c", args[0]}, env)) //nolint:gosec // the command is the agent's Bash call
 }

@@ -51,6 +51,7 @@ type Store interface {
 	Edges(ctx context.Context, explorationID int64, limit int) ([]Edge, error)
 	ListChanges(ctx context.Context, explorationID, taskID int64, after ChangeCursor, limit int) ([]Change, error)
 	ListClaims(ctx context.Context, explorationID int64, owner string) ([]HeldClaim, error)
+	IntentLeases(ctx context.Context, explorationID int64, intentIDs []int64, host string) ([]ClaimLease, error)
 	Root(ctx context.Context, explorationID int64) (description, goal string, err error)
 	AddConstraint(ctx context.Context, explorationID int64, kind, text, origin string) (int64, error)
 	ListConstraints(ctx context.Context, explorationID int64) ([]Constraint, error)
@@ -60,6 +61,7 @@ type Store interface {
 	ListTaskScope(ctx context.Context, taskID int64) ([]int64, error)
 	ListScopeRules(ctx context.Context, taskID int64) ([]ScopeRule, error)
 	IsInScope(ctx context.Context, taskID int64, target string) (bool, string, string, error)
+	CheckScope(ctx context.Context, taskID int64, targets []string) ([]ScopeCheck, error)
 	ListScopeEntries(ctx context.Context, taskID int64) ([]ScopeEntry, error)
 	ApproveScopeEntry(ctx context.Context, taskID int64, table string, id int64) error
 	DeleteScopeEntry(ctx context.Context, taskID int64, table string, id int64) error
@@ -206,6 +208,13 @@ type ScopeRule struct {
 	Reason string `json:"reason,omitempty"`
 }
 
+// ScopeCheck is IsInScope's answer for one target.
+type ScopeCheck struct {
+	InScope bool
+	Reason  string
+	Rule    string
+}
+
 // ScopeEntry is one row of a task's scope or of the scope of a company the
 // task covers, as the operator reviews it. Table is "task" or "company".
 type ScopeEntry struct {
@@ -219,8 +228,11 @@ type ScopeEntry struct {
 	Pending bool   `json:"pending"`
 	// AutoApproved marks an agent entry the auto-approve opt-in enforced
 	// without the operator's approval.
-	AutoApproved bool      `json:"auto_approved,omitempty"`
-	CreatedAt    time.Time `json:"created_at"`
+	AutoApproved bool `json:"auto_approved,omitempty"`
+	// Ignored is why scope checks skip this entry as too broad, for example
+	// one stored before the breadth checks existed or brought in by an import.
+	Ignored   string    `json:"ignored,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 // FindingInput holds the parameters for creating a finding.
@@ -302,6 +314,8 @@ type Overview struct {
 
 	UnrestoredTargetChanges []map[string]any `json:"unrestored_target_changes,omitempty"`
 	UnownedTargetChanges    *UnownedWarning  `json:"unowned_target_changes,omitempty"`
+
+	DataNote string `json:"data_note,omitempty"`
 }
 
 // Node is a vertex in the exploration graph (goal, hint, intent, fact, or finding).

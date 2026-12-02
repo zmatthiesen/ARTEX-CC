@@ -66,7 +66,7 @@ You need PostgreSQL running locally (or anywhere reachable).
    artex-cc init --pg "postgres://localhost/ccartex" --goal "Pentest example.com"
    ```
 
-   `init` creates the schema, sets up the engagement, generates a CA certificate for HTTPS interception, and prints trust instructions for your OS. See [Proxy CA trust](/docs/configuration/#proxy-ca-trust). It also prints an MCP config snippet; a password in the DSN is shown there as `***`, so fill it in or pass the DSN through `ARTEX_PG` in the server's `env` instead.
+   `init` creates the schema, sets up the engagement, generates a CA certificate for HTTPS interception, and prints trust instructions for your OS. See [Proxy CA trust](/docs/configuration/#proxy-ca-trust). It also prints an MCP config snippet; a password in the DSN is shown there as `***`, so fill it in or pass the DSN through `ARTEX_PG` in the server's `env` instead. Last, it prints an `env` block for `~/.claude/settings.json` that sends Claude Code's tools through the recording proxy; see [Claude Code CLI through the proxy](/docs/configuration/#claude-code-cli-through-the-proxy).
 
 2. Add the MCP server to Claude Code, in `~/.claude.json` or a project `.mcp.json`:
 
@@ -123,6 +123,18 @@ Open the **First login** link, which fills in the setup token, and choose a pass
 Both ports are published on `127.0.0.1` only. To use other host ports, set `ARTEX_WEB_PORT` and `ARTEX_PROXY_PORT` (for example `ARTEX_WEB_PORT=19400 docker compose up`); the banner shows the ports you chose.
 
 The recording proxy listens on `localhost:8788` (or the `ARTEX_PROXY_PORT` you chose). Clients from outside the container, including the host, must send the proxy credentials the container generates on first run: read them with `docker compose exec artex cat /app/data/proxy-auth` and use them as `http://artex:<password>@localhost:8788`. To choose your own, start with `ARTEX_PROXY_AUTH=user:password docker compose up -d` (see [Docker overrides](/docs/configuration/#docker-overrides)). Tools inside the container use `http://127.0.0.1:8788` without credentials.
+
+To test a lab running on the Docker host itself, agents in the container can reach it as `host.docker.internal`, which the compose file maps to the host on Linux too. Add that name (or the host's address) to the engagement scope first, or tools refuse it like any other out-of-scope target.
+
+On an SELinux host (Fedora, RHEL), the container cannot read the bind-mounted `~/.claude` until it is relabeled. Add the overlay that does it:
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.selinux.yml up
+```
+
+It uses the shared `:z` label rather than the private `:Z`, because `:Z` would make your real `~/.claude` readable only by this container and lock out Claude Code on the host. See [Troubleshooting](/docs/troubleshooting/#permission-denied-on-rootclaude-under-selinux).
+
+Chat agents' shell commands can connect only to the recording proxy, DNS and the approved scope: `docker-compose.yml` sets `ARTEX_EXEC_EGRESS=scope` and grants the container `NET_ADMIN` for the firewall, and the banner shows it on its `Egress:` line. If `serve` exits with `installing the firewall failed`, for example under rootless Docker or Podman, add `ARTEX_EXEC_EGRESS=off` to `.env` to run them unrestricted. See [Executor egress](/docs/web-ui/#executor-egress) and [Troubleshooting](/docs/troubleshooting/#serve-refuses-to-start-artex_exec_egress-installing-the-firewall-failed).
 
 To intercept HTTPS from the host, trust the proxy CA the container generated, after copying it out of the volume:
 

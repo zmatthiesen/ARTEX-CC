@@ -67,6 +67,8 @@ type Runner struct {
 	shellExe       string
 	shellScript    string
 	shellEnvPath   string
+	execMu         sync.Mutex
+	execIDs        *execIDTable
 	scopeToken     string
 	scopeTokenPath string
 	hookURL        string
@@ -144,7 +146,7 @@ func (r *Runner) workspace(id string) (string, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil { //nolint:gosec // id is a UUID-validated conversation id
 		return "", err
 	}
-	if err := r.chownWorkspace(dir); err != nil {
+	if err := r.chownWorkspace(id, dir); err != nil {
 		return "", err
 	}
 	return dir, nil
@@ -386,6 +388,17 @@ func (r *Runner) Running(id string) bool {
 	return ok && !rc.exited.Load()
 }
 
+// processDone is closed when the conversation's running process ends, and
+// nil when none runs.
+func (r *Runner) processDone(id string) <-chan struct{} {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if rc := r.processes[id]; rc != nil {
+		return rc.done
+	}
+	return nil
+}
+
 func (r *Runner) Start(ctx context.Context, id, model, agent, systemPrompt string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -473,7 +486,7 @@ func (r *Runner) Start(ctx context.Context, id, model, agent, systemPrompt strin
 	if conv.SessionID != "" {
 		args = append(args, "--resume", conv.SessionID)
 	}
-	env := append(r.shellEnv(), r.configEnv()...)
+	env := append(r.shellEnv(id), r.configEnv()...)
 	if settings.SubagentModel != "" {
 		env = append(env, "CLAUDE_CODE_SUBAGENT_MODEL="+settings.SubagentModel)
 	}
@@ -901,10 +914,11 @@ type parsedLine struct {
 }
 
 type claudeLine struct {
-	Type      string `json:"type"`
-	Subtype   string `json:"subtype"`
-	SessionID string `json:"session_id"`
-	Message   struct {
+	Type            string `json:"type"`
+	Subtype         string `json:"subtype"`
+	SessionID       string `json:"session_id"`
+	ParentToolUseID string `json:"parent_tool_use_id"`
+	Message         struct {
 		Content     json.RawMessage `json:"content"`
 		Model       json.RawMessage `json:"model"`
 		StopReason  json.RawMessage `json:"stop_reason"`
@@ -967,7 +981,8 @@ func parseClaudeLine(line []byte) (parsedLine, error) {
 		out.rateLimit = parseRateLimitInfo(l.RateLimitInfo)
 	case "assistant", "user":
 		if l.Type == "assistant" {
-			if m := rawString(l.Message.Model); m != syntheticModel {
+			// A subagent can run on another model than the conversation's.
+			if m := rawString(l.Message.Model); m != syntheticModel && l.ParentToolUseID == "" {
 				out.model = m
 			}
 			if rawString(l.Message.StopReason) == "refusal" {
@@ -991,6 +1006,9 @@ func parseClaudeLine(line []byte) (parsedLine, error) {
 			case "tool_result":
 				out.events = append(out.events, ChatEvent{Kind: ChatKindToolResult, ToolID: b.ToolUseID, Text: flattenContent(b.Content), IsError: b.IsError})
 			}
+		}
+		for i := range out.events {
+			out.events[i].ParentToolUseID = l.ParentToolUseID
 		}
 	case "result":
 		out.sessionID = l.SessionID

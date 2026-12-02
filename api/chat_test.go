@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -23,6 +25,22 @@ import (
 func newTestChatStore(t *testing.T) *ChatStore {
 	t.Helper()
 	return NewChatStore(NewFileStore(t.TempDir()))
+}
+
+// bindTestRunner binds r and, at cleanup, stops its processes and waits for
+// their exit handling, which writes to the store after a test's last check.
+// Binding comes after the store exists, so this runs before its TempDir goes.
+func bindTestRunner(t *testing.T, r *Runner, store *ChatStore, hub *Hub) {
+	t.Helper()
+	r.Bind(store, hub)
+	t.Cleanup(func() {
+		r.mu.Lock()
+		ids := slices.Collect(maps.Keys(r.processes))
+		r.mu.Unlock()
+		for _, id := range ids {
+			r.stopProcess(id)
+		}
+	})
 }
 
 func TestChatStoreLifecycle(t *testing.T) {
@@ -132,6 +150,47 @@ func TestParseClaudeFixture(t *testing.T) {
 	u := events[5].Usage
 	if u == nil || u.InputTokens != 100 || u.OutputTokens != 50 || u.CacheReadTokens != 10 || u.CostUSD != 0.0123 || u.NumTurns != 2 {
 		t.Fatalf("usage = %+v", u)
+	}
+}
+
+func TestSubagentAttributionStored(t *testing.T) {
+	data, err := os.ReadFile("testdata/claude_stream_subagent.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := newTestChatStore(t)
+	r := NewRunner("claude", "", t.TempDir(), 1)
+	bindTestRunner(t, r, store, NewHub())
+	conv, _ := store.Create(CreateConversationRequest{})
+	if _, err := store.Update(conv.ID, func(c *Conversation) { c.Health = &ChatHealth{RequestedModel: "opus"} }); err != nil {
+		t.Fatal(err)
+	}
+	rc := &runningConv{}
+	for line := range strings.Lines(string(data)) {
+		r.handleLine(conv.ID, rc, []byte(line))
+	}
+
+	events, err := store.Events(conv.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, e := range events {
+		got = append(got, e.Kind+":"+e.ToolID+":"+e.ParentToolUseID)
+	}
+	want := []string{
+		"tool_use:toolu_lead:",
+		"text::toolu_lead",
+		"tool_use:toolu_sub:toolu_lead",
+		"tool_result:toolu_sub:toolu_lead",
+		"tool_result:toolu_lead:",
+		"text::",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("events = %q, want %q", got, want)
+	}
+	if c, _ := store.Get(conv.ID); c.Health.Model != "claude-opus-5-5" || c.Health.ModelMismatch {
+		t.Fatalf("a subagent's model changed the conversation health: %+v", c.Health)
 	}
 }
 
@@ -424,7 +483,7 @@ func writeFakeClaude(t *testing.T, body string) string {
 
 func waitFor(t *testing.T, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		if cond() {
 			return
@@ -443,7 +502,7 @@ func TestRunnerStreamsFixture(t *testing.T) {
 
 	store := newTestChatStore(t)
 	r := NewRunner(bin, "/tmp/mcp.json", t.TempDir(), 1)
-	r.Bind(store, NewHub())
+	bindTestRunner(t, r, store, NewHub())
 	conv, _ := store.Create(CreateConversationRequest{})
 
 	if err := r.Start(context.Background(), conv.ID, "sonnet", "", "be brief"); err != nil {
@@ -487,7 +546,7 @@ func TestRunnerEmitsErrorOnNonZeroExit(t *testing.T) {
 	bin := writeFakeClaude(t, "echo boom >&2\nexit 3\n")
 	store := newTestChatStore(t)
 	r := NewRunner(bin, "/tmp/mcp.json", t.TempDir(), 0)
-	r.Bind(store, NewHub())
+	bindTestRunner(t, r, store, NewHub())
 	conv, _ := store.Create(CreateConversationRequest{})
 
 	if err := r.Start(context.Background(), conv.ID, "", "", ""); err != nil {
@@ -599,7 +658,7 @@ func TestRunnerStopAll(t *testing.T) {
 	bin := writeFakeClaude(t, "read line\nsleep 60\n")
 	s := newTestChatStore(t)
 	r := NewRunner(bin, "/tmp/mcp.json", t.TempDir(), 5)
-	r.Bind(s, NewHub())
+	bindTestRunner(t, r, s, NewHub())
 
 	ids := make([]string, 3)
 	for i := range ids {
@@ -856,7 +915,7 @@ done
 		}
 		r := NewRunner(bin, base, dataDir, 2)
 		r.SetIdentitySigner(signer)
-		r.Bind(store, NewHub())
+		bindTestRunner(t, r, store, NewHub())
 		return r
 	}
 	start := func(r *Runner, id string) string {

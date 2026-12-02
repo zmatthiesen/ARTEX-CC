@@ -67,6 +67,47 @@ The setup token only exists until a web UI password is set. If the `data` volume
 
 The compose project is named `artex-cc`, so the container is `artex-cc-artex-1`, not `artex`. Use `docker compose logs artex` from the checkout, or `docker logs artex-cc-artex-1`.
 
+## Permission denied on `/root/.claude` under SELinux
+
+On Fedora, RHEL and other SELinux hosts, the bind-mounted `~/.claude` keeps its host label, so the container is denied access to it and web UI chat cannot start Claude Code. Start with the SELinux overlay, which relabels the mount with the shared `:z` option:
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.selinux.yml up -d
+```
+
+Do not change it to `:Z`: that labels the directory private to one container, and Claude Code on the host then loses access to its own config. The named volumes need no relabeling.
+
+## `serve` refuses to start: `ARTEX_EXEC_EGRESS=... installing the firewall failed`
+
+`ARTEX_EXEC_EGRESS` is set (`docker-compose.yml` sets `scope` by default), so `serve` must install the [executor egress](/docs/web-ui/#executor-egress) firewall, and it could not. `serve` exits rather than run chat agents' commands unrestricted. Common causes:
+
+- The container lacks `CAP_NET_ADMIN`: a compose file of your own, or a `docker run`, without `cap_add: [NET_ADMIN]` (`--cap-add NET_ADMIN`), or a runtime that refuses it, such as some rootless Docker or Podman setups.
+- The kernel has no iptables `filter` support (`ip_tables`, or the nftables compatibility modules) available to the container.
+- `ip6tables` fails while the container has IPv6 configured beyond `lo` (see below).
+
+Grant the capability where you can. Where you cannot, opt out and run chat agents' commands unrestricted by setting `ARTEX_EXEC_EGRESS=off` in `.env` next to `docker-compose.yml` or in the environment:
+
+```sh
+echo ARTEX_EXEC_EGRESS=off >> .env
+docker compose up -d
+```
+
+Outside Docker, unset `ARTEX_EXEC_EGRESS` or set it to `off`. `cannot restrict executors` instead names another missing requirement, such as `--proxy`, running `serve` as root, or `CAP_SETPCAP`.
+
+When the error comes from `ip6tables-restore` while `iptables-restore` worked, the kernel or container has no usable IPv6 netfilter but does have IPv6 configured beyond `lo`, so `serve` will not leave IPv6 open. Load the `ip6_tables` module (or the nftables equivalents) on the host, or disable IPv6 in the container (`sysctl net.ipv6.conf.all.disable_ipv6=1`, or a Docker network without IPv6); `serve` then restricts IPv4 only.
+
+## `serve` warns that it lacks `CAP_SETPCAP`
+
+`serve` runs as root but without `CAP_SETPCAP`, as under a runtime that drops it while keeping the rest, so it cannot take capabilities out of the bounding set of chat agents' commands and `capture_command_output`. They still run as unprivileged uids, but a setuid or file-capability program could hand them any capability `serve` holds. With `ARTEX_EXEC_EGRESS` off, `serve` warns and runs them with the full bounding set; with it on, `serve` refuses to start, since `CAP_NET_ADMIN` regained that way would undo the restriction. Grant the capability back (`cap_add: [SETPCAP]`, or remove it from `cap_drop`); Docker's default set includes it.
+
+## Agents' `nmap` or `ssh` fails with `connection refused` or `Operation not permitted`
+
+In Docker, [executor egress](/docs/web-ui/#executor-egress) is `scope` by default, so chat agents' commands reach directly only the in-scope IPs and CIDRs and the addresses in-scope domain names themselves resolve to. With no scope rules nothing is reachable beyond the proxy, and a `*.example.com` rule covers `example.com` alone. Add the target's IP or a CIDR to the scope; it takes effect within 30 seconds. HTTP and HTTPS through the proxy reach any host regardless. To lift the restriction, set `ARTEX_EXEC_EGRESS=off` in `.env`.
+
+## Agents cannot reach a lab on the Docker host
+
+From inside the container, `localhost` is the container. Use `host.docker.internal`, which `docker-compose.yml` maps to the host, and add it to the engagement scope, since the scope check treats it like any other target. The lab must listen on an address the Docker bridge can reach (not only `127.0.0.1`), and the host firewall must allow it.
+
 ## Docker starts with an empty engagement after upgrading
 
 `docker-compose.yml` now names its project `artex-cc`. Earlier versions took the project name from the checkout's folder, so an existing stack kept its database and data in volumes named after that folder (for example `cc-artex_pgdata` and `cc-artex_data`), and the new `artex-cc_*` volumes start empty. The old volumes are still there: `docker volume ls`. Either keep using them by starting with the old project name:

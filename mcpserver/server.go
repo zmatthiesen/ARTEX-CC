@@ -36,12 +36,18 @@ type Server struct {
 	taskID        int64
 	explorationID int64
 	traffic       *traffic.Traffic
+	audit         tools.AuditEmitter
 	evidence      *evidence.Store
+	execCfg       tools.ExecConfig
+	riskScorer    tools.RiskScorer
 	notifier      ToolNotifier
 	onRelease     func(holder string, claims int64)
 	wrapup        *wrapupCache
 	callHook      func(identity string) (done func())
 	version       string
+	auditKey      []byte
+	claudeSession string
+	toolCalls     *toolCallAudit
 }
 
 // Option is a functional option for configuring a Server.
@@ -61,9 +67,38 @@ func WithTraffic(t *traffic.Traffic) Option {
 	return func(s *Server) { s.traffic = t }
 }
 
+// WithAudit returns an Option that provides the audit log for re-registration on engagement switch.
+func WithAudit(a tools.AuditEmitter) Option {
+	return func(s *Server) { s.audit = a }
+}
+
+// WithAuditKey sets the key for the keyed digests in tool_call audit records,
+// such as artex.tool.args_hmac. Without it a random per-process key is used.
+func WithAuditKey(key []byte) Option {
+	return func(s *Server) { s.auditKey = key }
+}
+
+// WithClaudeSessionID stamps every tool_call audit record with the Claude
+// Code session id serve --stdio was spawned with (CLAUDE_CODE_SESSION_ID).
+func WithClaudeSessionID(id string) Option {
+	return func(s *Server) { s.claudeSession = id }
+}
+
 // WithEvidence returns an Option that provides the evidence store for re-registration on engagement switch.
 func WithEvidence(es *evidence.Store) Option {
 	return func(s *Server) { s.evidence = es }
+}
+
+// WithExecConfig returns an Option that sets the privilege-drop
+// configuration for capture_command_output.
+func WithExecConfig(cfg tools.ExecConfig) Option {
+	return func(s *Server) { s.execCfg = cfg }
+}
+
+// WithRiskScorer returns an Option that scores every command
+// capture_command_output runs and includes the result in the response.
+func WithRiskScorer(fn tools.RiskScorer) Option {
+	return func(s *Server) { s.riskScorer = fn }
 }
 
 // WithNotifier returns an Option that installs a callback invoked after each
@@ -99,6 +134,9 @@ func New(registry *tools.Registry, opts ...Option) *Server {
 	}
 	for _, opt := range opts {
 		opt(s)
+	}
+	if s.audit != nil {
+		s.toolCalls = newToolCallAudit(s.audit, s.auditKey, s.claudeSession, s.ActiveEngagement)
 	}
 	if s.store != nil {
 		s.wrapup = newWrapupCache(s.store, func() int64 {
@@ -142,7 +180,7 @@ func New(registry *tools.Registry, opts ...Option) *Server {
 }
 
 func (s *Server) addTool(t tools.Tool) {
-	handle := makeHandlerWithNotifier(t, s.notifier, s.wrapup)
+	handle := makeHandlerWithNotifier(t, s.notifier, s.wrapup, s.toolCalls)
 	s.mcp.AddTool(convertTool(t), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		s.noteIdentity(ctx)
 		if s.callHook != nil {
@@ -431,6 +469,9 @@ intents yourself.
   key, service, scheduled task, account, config), call record_target_change
   with its original fingerprint (sha256:<hex> of a file, absent for
   something you create) and where you keep the backup.
+- Before changing a host, call lease_status with that host. If another
+  holder has a live claim on an intent there, pick other work or stay
+  read-only on that host instead of colliding with it.
 - If record_target_change returns a warning, another live change already
   exists on that resource and what you see is not the original. Restore to
   the returned baseline, never to your own backup, and coordinate with the
@@ -489,9 +530,11 @@ are recorded.
 
 ## When to stop
 
-Call prove_goal when a finding or fact proves a goal met. When all goals are
-met, the engagement is complete. If all directions are exhausted without
-meeting goals, report what was tested and what remains unclear.
+Call prove_goal when a finding or fact proves a goal met. A fact proves a goal
+only once bind_fact_traffic has found its evidence line in recorded traffic, so
+quote the response verbatim in record_fact. When all goals are met, the
+engagement is complete. If all directions are exhausted without meeting goals,
+report what was tested and what remains unclear.
 
 ## Hands-free mode
 

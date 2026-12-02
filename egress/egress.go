@@ -241,7 +241,9 @@ func (g *Governor) host(key string) *hostState {
 
 // acquire waits for a host slot, a token of the host's bucket (or the end of
 // its backoff) plus the jitter, then a global slot, taken last so a waiting
-// host holds no global slot. release frees both; it may be called twice.
+// host holds no global slot. A wait cut short by ctx refunds its token so a
+// cancelled request leaves no debt. release frees both slots; it may be called
+// twice.
 func (g *Governor) acquire(ctx context.Context, key string) (release func(), err error) {
 	h := g.host(key)
 	select {
@@ -261,6 +263,7 @@ func (g *Governor) acquire(ctx context.Context, key string) (release func(), err
 		}
 	}
 	if err != nil {
+		g.refund(h)
 		<-h.slots
 		return nil, err
 	}
@@ -562,8 +565,9 @@ type stored struct {
 
 // send makes one request within the host's limits. A 429/503 pauses the host
 // and, for a bodiless GET/HEAD/OPTIONS, is retried up to MaxRetries times; a
-// request that may change state is never retried. The slots are held until
-// the response body is closed.
+// request that may change state is never retried. A bot-mitigation challenge
+// is returned as is, without a retry or a pause. The slots are held until the
+// response body is closed.
 func (t *transport) send(req *http.Request) (*http.Response, error) {
 	host := HostKey(req.URL)
 	for attempt := 0; ; attempt++ {
@@ -578,6 +582,10 @@ func (t *transport) send(req *http.Request) (*http.Response, error) {
 		}
 		resp.Body = &releaseBody{resp.Body, release}
 		if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode != http.StatusServiceUnavailable {
+			return resp, nil
+		}
+		if provider, ok := botCheckpoint(resp); ok {
+			slog.Warn("bot checkpoint, not retried", "host", host, "status", resp.StatusCode, "provider", provider)
 			return resp, nil
 		}
 		d, ok := t.g.backoff(resp.Header, attempt)
